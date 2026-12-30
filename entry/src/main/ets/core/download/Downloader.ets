@@ -82,12 +82,12 @@ export class Downloader {
     const partPath: string = destPath + '.part';
     removeIfExists(partPath);
 
-    const file: fileIo.File = fileIo.openSync(
+    const file: fileIo.File = await fileIo.open(
       partPath, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     const fd: number = file.fd;
 
-    const req: http.HttpRequest = http.createHttp();
-    handle.attach(req);
+    let req: http.HttpRequest | null = null;
+    let complete: boolean = false;
 
     let written: number = 0;
     let total: number = 0;
@@ -120,6 +120,12 @@ export class Downloader {
     };
 
     try {
+      // 等待打开临时文件时，用户可能已经取消任务。
+      if (handle.isCancelled()) {
+        throw new DownloadError('已取消');
+      }
+      req = http.createHttp();
+      handle.attach(req);
       req.on('dataReceive', onData);
       req.on('dataReceiveProgress', onProg);
 
@@ -144,9 +150,8 @@ export class Downloader {
       if (total > 0 && written < total) {
         throw new DownloadError(`数据不完整：收到 ${written} / ${total} 字节`);
       }
+      complete = true;
     } catch (e) {
-      closeQuiet(file);
-      removeIfExists(partPath);
       if (handle.isCancelled()) {
         throw new DownloadError('已取消');
       }
@@ -155,13 +160,24 @@ export class Downloader {
       }
       throw new DownloadError(errText(e as object));
     } finally {
-      req.off('dataReceive', onData);
-      req.off('dataReceiveProgress', onProg);
-      req.destroy();
-      handle.detach();
+      try {
+        if (req !== null) {
+          req.off('dataReceive', onData);
+          req.off('dataReceiveProgress', onProg);
+          req.destroy();
+        }
+      } finally {
+        handle.detach();
+        await closeQuiet(file);
+        if (!complete || handle.isCancelled()) {
+          removeIfExists(partPath);
+        }
+      }
     }
 
-    closeQuiet(file);
+    if (handle.isCancelled()) {
+      throw new DownloadError('已取消');
+    }
     // .part → 正式名
     removeIfExists(destPath);
     try {
@@ -181,9 +197,9 @@ export class Downloader {
   }
 }
 
-function closeQuiet(f: fileIo.File): void {
+async function closeQuiet(f: fileIo.File): Promise<void> {
   try {
-    fileIo.closeSync(f);
+    await fileIo.close(f);
   } catch (e) {
     // 已关闭，忽略
   }
